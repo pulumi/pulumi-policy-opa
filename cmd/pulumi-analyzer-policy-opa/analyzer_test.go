@@ -15,6 +15,7 @@
 package main
 
 import (
+	"reflect"
 	"testing"
 
 	"github.com/pulumi/pulumi/sdk/v3/go/common/resource"
@@ -969,4 +970,96 @@ func TestBuildKubernetesAdmissionStackInput(t *testing.T) {
 			t.Errorf("expected 0 resources, got %d", len(resList))
 		}
 	})
+}
+
+func TestMappableProperties(t *testing.T) {
+	t.Parallel()
+
+	secret := resource.MakeSecret
+	known := func(v resource.PropertyValue, isSecret bool) resource.PropertyValue {
+		return resource.NewProperty(resource.Output{Element: v, Known: true, Secret: isSecret})
+	}
+	ingress := func(wrap func(resource.PropertyValue) resource.PropertyValue) resource.PropertyValue {
+		return resource.NewProperty(resource.PropertyMap{
+			"fromPort":   wrap(resource.NewProperty(22.0)),
+			"cidrBlocks": wrap(resource.NewProperty([]resource.PropertyValue{wrap(resource.NewProperty("0.0.0.0/0"))})),
+		})
+	}
+	plain := func(v resource.PropertyValue) resource.PropertyValue { return v }
+	wantIngress := []any{map[string]any{"fromPort": 22.0, "cidrBlocks": []any{"0.0.0.0/0"}}}
+
+	cases := map[string]struct {
+		value resource.PropertyValue
+		want  any
+	}{
+		"plain":                  {resource.NewProperty(false), false},
+		"secret bool":            {secret(resource.NewProperty(false)), false},
+		"secret string":          {secret(resource.NewProperty("s")), "s"},
+		"nested secret":          {secret(secret(resource.NewProperty(1.0))), 1.0},
+		"known output":           {known(resource.NewProperty(true), false), true},
+		"known secret output":    {known(resource.NewProperty(true), true), true},
+		"secret list":            {secret(resource.NewProperty([]resource.PropertyValue{ingress(plain)})), wantIngress},
+		"list of secret objects": {resource.NewProperty([]resource.PropertyValue{secret(ingress(plain))}), wantIngress},
+		"secrets at every level": {
+			secret(resource.NewProperty([]resource.PropertyValue{secret(ingress(secret))})), wantIngress,
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			got := mappableProperties(resource.PropertyMap{"p": tc.value})["p"]
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("got %#v, want %#v", got, tc.want)
+			}
+		})
+	}
+
+	t.Run("unknown values stay distinct from real ones", func(t *testing.T) {
+		t.Parallel()
+		unknown := resource.MakeComputed(resource.NewProperty(false))
+		for name, v := range map[string]resource.PropertyValue{
+			"computed":        unknown,
+			"secret computed": secret(unknown),
+			"unknown output":  resource.NewProperty(resource.Output{Element: resource.NewProperty(false)}),
+		} {
+			if got := mappableProperties(resource.PropertyMap{"p": v})["p"]; got == false {
+				t.Errorf("%s: an unknown bool must not look like a real false", name)
+			}
+		}
+	})
+}
+
+func TestInputsUnwrapSecrets(t *testing.T) {
+	t.Parallel()
+
+	r := makeK8sResource("kubernetes:core/v1:Secret", "my-secret", nil)
+	r.Properties = resource.PropertyMap{
+		"metadata": resource.MakeSecret(resource.NewProperty(resource.PropertyMap{
+			"name": resource.NewProperty("from-metadata"),
+		})),
+		"immutable": resource.MakeSecret(resource.NewProperty(false)),
+	}
+	r.Provider = &plugin.AnalyzerProviderResource{
+		Properties: resource.PropertyMap{"token": resource.MakeSecret(resource.NewProperty("t"))},
+	}
+
+	input := buildOPAInput(r)
+	if got := input["immutable"]; got != false {
+		t.Errorf("input.immutable = %#v, want false", got)
+	}
+	if got := input["properties"].(map[string]any)["immutable"]; got != false {
+		t.Errorf("input.properties.immutable = %#v, want false", got)
+	}
+	provider := input["provider"].(map[string]any)
+	if got := provider["properties"].(map[string]any)["token"]; got != "t" {
+		t.Errorf("input.provider.properties.token = %#v, want \"t\"", got)
+	}
+
+	review := buildKubernetesAdmissionInput(r, parseK8sTypeToken(string(r.Type)))["review"].(map[string]any)
+	if got := review["object"].(map[string]any)["immutable"]; got != false {
+		t.Errorf("input.review.object.immutable = %#v, want false", got)
+	}
+	if got := review["name"]; got != "from-metadata" {
+		t.Errorf("input.review.name = %#v, want \"from-metadata\"", got)
+	}
 }
