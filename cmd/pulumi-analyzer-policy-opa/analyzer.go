@@ -273,6 +273,25 @@ func buildOptionsMap(r plugin.AnalyzerResource) map[string]any {
 	}
 }
 
+// mappableProperties converts a property map to plain Go values for Rego. Unlike
+// PropertyMap.Mappable, it unwraps secrets and known outputs, so that a rule sees the
+// same value whether or not it is secret. Unknown values keep their wrapped shape: they
+// hold their type's zero value, which a rule must not mistake for a real one.
+func mappableProperties(props resource.PropertyMap) map[string]any {
+	return props.MapRepl(nil, unwrapKnownValue)
+}
+
+func unwrapKnownValue(v resource.PropertyValue) (any, bool) {
+	switch {
+	case v.IsSecret():
+		return v.SecretValue().Element.MapRepl(nil, unwrapKnownValue), true
+	case v.IsOutput() && v.OutputValue().Known:
+		return v.OutputValue().Element.MapRepl(nil, unwrapKnownValue), true
+	default:
+		return nil, false
+	}
+}
+
 // buildProviderMap constructs the provider info map for a resource.
 func buildProviderMap(r plugin.AnalyzerResource) map[string]any {
 	if r.Provider != nil {
@@ -280,7 +299,7 @@ func buildProviderMap(r plugin.AnalyzerResource) map[string]any {
 			"type":       string(r.Provider.Type),
 			"name":       r.Provider.Name,
 			"urn":        string(r.Provider.URN),
-			"properties": r.Provider.Properties.Mappable(),
+			"properties": mappableProperties(r.Provider.Properties),
 		}
 	}
 	return map[string]any{}
@@ -317,7 +336,7 @@ func buildOPAInput(r plugin.AnalyzerResource) map[string]any {
 	// the Node Policy SDK frequently reach for input.props by muscle memory, and a
 	// silent miss there leaves an undefined reference — a rule that matches nothing, or
 	// everything if it sits under `not`. Both point at the same map.
-	propsBag := r.Properties.Mappable()
+	propsBag := mappableProperties(r.Properties)
 	obj["properties"] = propsBag
 	obj["props"] = propsBag
 
@@ -406,7 +425,7 @@ func buildKubernetesAdmissionInput(
 	r plugin.AnalyzerResource,
 	k8sInfo *k8sTypeInfo,
 ) map[string]any {
-	props := r.Properties.Mappable()
+	props := mappableProperties(r.Properties)
 
 	// Build the review object — start with the resource properties.
 	reviewObject := make(map[string]any, len(props)+2)
