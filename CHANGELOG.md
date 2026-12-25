@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Bug Fixes
+
+- **Secret property values never matched rules**: secrets reached Rego wrapped as `{"Element": {"V": <value>}}`.
+  They now arrive as plain values. A policy that read `x.Element.V` to unwrap a secret itself should read `x`.
+  Unknown preview values keep their wrapped shape.
+
 ## v1.1.3
 
 ### Bug Fixes
